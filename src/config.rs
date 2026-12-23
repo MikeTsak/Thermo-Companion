@@ -13,9 +13,9 @@ pub struct Config {
     pub printer: String,
     /// Characters per line (see the ruler on the test slip).
     pub paper_chars: usize,
-    /// Print Greek as Latin letters ("Geia sou"). Safe on every printer.
+    /// Print Greek as Latin letters ("Geia sou"). Fallback for printers without a Greek code page.
     pub greeklish: bool,
-    /// ESC t n code page number; None leaves the printer's default.
+    /// ESC t n code page number; None selects PC737 (14) automatically when Greek printing is active.
     pub codepage: Option<u8>,
     /// A tiny Pip sticker at the bottom of every slip.
     pub pip_stickers: bool,
@@ -88,7 +88,7 @@ impl Default for Config {
         Config {
             printer: "EPSON TM-T20III Receipt".into(),
             paper_chars: 42,
-            greeklish: true,
+            greeklish: false,
             codepage: None,
             pip_stickers: true,
             start_with_windows: false,

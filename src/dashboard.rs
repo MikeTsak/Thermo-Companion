@@ -2788,15 +2788,32 @@ impl Dash {
                 ui.add(egui::DragValue::new(&mut self.cfg.paper_chars).range(16..=64));
                 ui.label(mono("(48 = 80 mm paper, 32 = 58 mm; check the ruler on the test slip)", DIM));
             });
-            toggle(ui, &mut self.cfg.greeklish, "print Greek letters as Latin (works on every printer)");
-            ui.horizontal(|ui| {
-                ui.label("Greek code page number");
-                let mut cp = self.cfg.codepage.map(|n| n.to_string()).unwrap_or_default();
-                if text_field(ui, &mut cp, "blank", 60.0).changed() {
-                    self.cfg.codepage = cp.trim().parse::<u8>().ok();
-                }
-                ui.label(mono("advanced", DIM));
-            });
+            toggle(ui, &mut self.cfg.greeklish, "print Greek letters as Latin (fallback for printers without Greek)");
+            if !self.cfg.greeklish {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Greek code page");
+                    let active = self.cfg.codepage.unwrap_or(escpos::DEFAULT_GREEK_CODEPAGE);
+                    for (label, page) in [
+                        ("PC737 (14)", None),
+                        ("WPC1253 (47)", Some(47u8)),
+                        ("ISO-8859-7 (15)", Some(15u8)),
+                        ("PC869 (38)", Some(38u8)),
+                    ] {
+                        let sel = match page {
+                            None => self.cfg.codepage.is_none() || self.cfg.codepage == Some(escpos::DEFAULT_GREEK_CODEPAGE),
+                            Some(n) => self.cfg.codepage == Some(n),
+                        };
+                        if ui.selectable_label(sel, mono(label, if sel { AMBER } else { DIM })).clicked() {
+                            self.cfg.codepage = page;
+                        }
+                    }
+                    let mut cp = self.cfg.codepage.map(|n| n.to_string()).unwrap_or_default();
+                    if text_field(ui, &mut cp, "14", 46.0).changed() {
+                        self.cfg.codepage = cp.trim().parse::<u8>().ok();
+                    }
+                    ui.label(mono(&format!("active: ESC t {active}"), DIM));
+                });
+            }
             toggle(ui, &mut self.cfg.pip_stickers, "add a tiny Pip sticker to the bottom of every slip");
             if action(ui, "test print", AMBER).clicked() {
                 let cfg = self.cfg.clone();

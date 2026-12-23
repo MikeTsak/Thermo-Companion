@@ -9,7 +9,10 @@ use crate::raster::{self, Bitmap};
 use chrono::{Datelike, Local, NaiveDate};
 
 const ESC: u8 = 0x1b;
+const FS: u8 = 0x1c;
 const GS: u8 = 0x1d;
+/// Standard ESC/POS character code table for PC737 (Greek) on Epson/Bixolon printers.
+pub const DEFAULT_GREEK_CODEPAGE: u8 = 14;
 /// Width of the "  09:00   " column in the agenda.
 const PREFIX: usize = 10;
 
@@ -29,7 +32,11 @@ pub struct Slip<'a> {
 impl<'a> Slip<'a> {
     pub fn new(cfg: &'a Config) -> Self {
         let mut buf = vec![ESC, b'@'];
-        if let Some(n) = cfg.codepage {
+        if !cfg.greeklish {
+            // Ensure single-byte mode on printers that power up in multi-byte/Kanji mode.
+            buf.extend_from_slice(&[FS, b'.']);
+        }
+        if let Some(n) = active_codepage(cfg) {
             buf.extend_from_slice(&[ESC, b't', n]);
         }
         Slip { buf, cfg }
@@ -66,16 +73,13 @@ impl<'a> Slip<'a> {
 
     /// Text → what the printer will actually be sent (Greek handling, punctuation).
     pub fn prep(&self, s: &str) -> String {
-        if self.cfg.greeklish {
-            translit(s)
-        } else {
-            s.chars().map(fold).collect()
-        }
+        prep_text(self.cfg, s)
     }
 
     /// Print one line that has already been through `prep`.
     pub fn put(&mut self, s: &str) {
-        let bytes: Vec<u8> = s.chars().map(enc_char).collect();
+        let cp = active_codepage(self.cfg);
+        let bytes: Vec<u8> = s.chars().map(|c| enc_char_for(c, cp)).collect();
         self.buf.extend(bytes);
         self.buf.push(b'\n');
     }
@@ -832,13 +836,7 @@ pub fn stub(cfg: &Config, e: &Event) -> Vec<u8> {
 fn format_text_lines(cfg: &Config, text: &str, o: &TextOpts) -> Vec<String> {
     let base_w = cfg.paper_chars.max(16);
     let width = if o.big { (base_w / 2).max(8) } else { base_w };
-    let prep = |s: &str| -> String {
-        if cfg.greeklish {
-            translit(s)
-        } else {
-            s.chars().map(fold).collect()
-        }
-    };
+    let prep = |s: &str| prep_text(cfg, s);
     let mut out = Vec::new();
     let text = text.replace("\r\n", "\n");
     for raw in text.split('\n') {
@@ -942,29 +940,193 @@ pub fn test_slip(cfg: &Config) -> Vec<u8> {
 
 // ------------------------------------------------------------- encoding
 
-/// Typographic punctuation that printers don't have → plain ASCII.
-fn fold(c: char) -> char {
+pub fn active_codepage(cfg: &Config) -> Option<u8> {
+    cfg.codepage.or_else(|| (!cfg.greeklish).then_some(DEFAULT_GREEK_CODEPAGE))
+}
+
+fn prep_text(cfg: &Config, s: &str) -> String {
+    let norm = normalize_greek(s);
+    if cfg.greeklish {
+        return translit(&norm);
+    }
+    let cp = active_codepage(cfg);
+    let has_euro = cp == Some(47);
+    let has_guillemets = matches!(cp, Some(15 | 38 | 47));
+    let mut out = String::with_capacity(norm.len());
+    for c in norm.chars() {
+        match c {
+            '\u{20ac}' if !has_euro => out.push_str("EUR"),
+            '\u{ab}' | '\u{bb}' if !has_guillemets => out.push('"'),
+            _ => out.push(fold(c)),
+        }
+    }
+    out
+}
+
+/// Normalize NFD combining marks, polytonic/oxia vowels, and alternate Greek code points to monotonic NFC.
+fn normalize_greek(s: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(s.len());
+    for raw in s.chars() {
+        match raw {
+            // Combining acute / grave / perispomeni / Greek oxia
+            '\u{0300}' | '\u{0301}' | '\u{0341}' | '\u{0342}' => {
+                if let Some(prev) = out.last_mut() {
+                    if let Some(acc) = add_tonos(*prev) {
+                        *prev = acc;
+                    }
+                }
+            }
+            // Combining diaeresis
+            '\u{0308}' => {
+                if let Some(prev) = out.last_mut() {
+                    if let Some(dia) = add_dialytika(*prev) {
+                        *prev = dia;
+                    }
+                }
+            }
+            // Combining Greek dialytika + tonos
+            '\u{0344}' => {
+                if let Some(prev) = out.last_mut() {
+                    match *prev {
+                        'ι' | 'ί' | 'ϊ' => *prev = 'ΐ',
+                        'υ' | 'ύ' | 'ϋ' => *prev = 'ΰ',
+                        'Ι' | 'Ί' => *prev = 'Ϊ',
+                        'Υ' | 'Ύ' => *prev = 'Ϋ',
+                        _ => {}
+                    }
+                }
+            }
+            // Strip other combining diacritics (breathings, iota subscript, etc.)
+            '\u{0302}'..='\u{036f}' => {}
+            _ => out.push(fold_greek_variants(raw)),
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn add_tonos(c: char) -> Option<char> {
+    Some(match c {
+        'α' => 'ά',
+        'ε' => 'έ',
+        'η' => 'ή',
+        'ι' => 'ί',
+        'ο' => 'ό',
+        'υ' => 'ύ',
+        'ω' => 'ώ',
+        'ϊ' => 'ΐ',
+        'ϋ' => 'ΰ',
+        'Α' => 'Ά',
+        'Ε' => 'Έ',
+        'Η' => 'Ή',
+        'Ι' => 'Ί',
+        'Ο' => 'Ό',
+        'Υ' => 'Ύ',
+        'Ω' => 'Ώ',
+        _ => return None,
+    })
+}
+
+fn add_dialytika(c: char) -> Option<char> {
+    Some(match c {
+        'ι' => 'ϊ',
+        'ί' => 'ΐ',
+        'υ' => 'ϋ',
+        'ύ' => 'ΰ',
+        'Ι' | 'Ί' => 'Ϊ',
+        'Υ' | 'Ύ' => 'Ϋ',
+        _ => return None,
+    })
+}
+
+fn fold_greek_variants(c: char) -> char {
     match c {
-        '\u{2013}' | '\u{2014}' => '-',
-        '\u{2018}' | '\u{2019}' => '\'',
-        '\u{201c}' | '\u{201d}' => '"',
-        '\u{2026}' => '.',
-        '\u{a0}' => ' ',
+        '\u{00b5}' => 'μ', // Micro sign
+        '\u{2126}' => 'Ω', // Ohm sign
+        '\u{037e}' => ';', // Greek question mark
+        '\u{0387}' => '\u{00b7}', // Greek ano teleia -> middle dot
+        '\u{03d1}' => 'θ',
+        '\u{03d2}' => 'Υ',
+        '\u{03d3}' => 'Ύ',
+        '\u{03d4}' => 'Ϋ',
+        '\u{03d5}' => 'φ',
+        '\u{03d6}' => 'π',
+        '\u{03f0}' => 'κ',
+        '\u{03f1}' => 'ρ',
+        '\u{03f2}' => 'ς',
+        '\u{03f4}' => 'Θ',
+        '\u{03f5}' => 'ε',
+        '\u{1f00}'..='\u{1fff}' => polytonic_to_monotonic(c),
         _ => c,
     }
 }
 
-fn enc_char(c: char) -> u8 {
+fn polytonic_to_monotonic(c: char) -> char {
+    match c {
+        '\u{1f00}' | '\u{1f01}' | '\u{1f80}' | '\u{1f81}' | '\u{1fb0}' | '\u{1fb1}' | '\u{1fb3}' => 'α',
+        '\u{1f02}'..='\u{1f07}' | '\u{1f70}' | '\u{1f71}' | '\u{1f82}'..='\u{1f87}' | '\u{1fb2}' | '\u{1fb4}' | '\u{1fb6}' | '\u{1fb7}' => 'ά',
+        '\u{1f08}' | '\u{1f09}' | '\u{1f88}' | '\u{1f89}' | '\u{1fb8}' | '\u{1fb9}' | '\u{1fbc}' => 'Α',
+        '\u{1f0a}'..='\u{1f0f}' | '\u{1f8a}'..='\u{1f8f}' | '\u{1fba}' | '\u{1fbb}' => 'Ά',
+        '\u{1f10}' | '\u{1f11}' => 'ε',
+        '\u{1f12}'..='\u{1f15}' | '\u{1f72}' | '\u{1f73}' => 'έ',
+        '\u{1f18}' | '\u{1f19}' => 'Ε',
+        '\u{1f1a}'..='\u{1f1d}' | '\u{1fc8}' | '\u{1fc9}' => 'Έ',
+        '\u{1f20}' | '\u{1f21}' | '\u{1f90}' | '\u{1f91}' | '\u{1fc3}' => 'η',
+        '\u{1f22}'..='\u{1f27}' | '\u{1f74}' | '\u{1f75}' | '\u{1f92}'..='\u{1f97}' | '\u{1fc2}' | '\u{1fc4}' | '\u{1fc6}' | '\u{1fc7}' => 'ή',
+        '\u{1f28}' | '\u{1f29}' | '\u{1f98}' | '\u{1f99}' | '\u{1fcc}' => 'Η',
+        '\u{1f2a}'..='\u{1f2f}' | '\u{1f9a}'..='\u{1f9f}' | '\u{1fca}' | '\u{1fcb}' => 'Ή',
+        '\u{1f30}' | '\u{1f31}' | '\u{1fbe}' | '\u{1fd0}' | '\u{1fd1}' => 'ι',
+        '\u{1f32}'..='\u{1f37}' | '\u{1f76}' | '\u{1f77}' | '\u{1fd6}' => 'ί',
+        '\u{1fd2}' | '\u{1fd3}' | '\u{1fd7}' => 'ΐ',
+        '\u{1f38}' | '\u{1f39}' | '\u{1fd8}' | '\u{1fd9}' => 'Ι',
+        '\u{1f3a}'..='\u{1f3f}' | '\u{1fda}' | '\u{1fdb}' => 'Ί',
+        '\u{1f40}' | '\u{1f41}' => 'ο',
+        '\u{1f42}'..='\u{1f45}' | '\u{1f78}' | '\u{1f79}' => 'ό',
+        '\u{1f48}' | '\u{1f49}' => 'Ο',
+        '\u{1f4a}'..='\u{1f4d}' | '\u{1ff8}' | '\u{1ff9}' => 'Ό',
+        '\u{1f50}' | '\u{1f51}' | '\u{1fe0}' | '\u{1fe1}' => 'υ',
+        '\u{1f52}'..='\u{1f57}' | '\u{1f7a}' | '\u{1f7b}' | '\u{1fe6}' => 'ύ',
+        '\u{1fe2}' | '\u{1fe3}' | '\u{1fe7}' => 'ΰ',
+        '\u{1f59}' | '\u{1fe8}' | '\u{1fe9}' => 'Υ',
+        '\u{1f5b}' | '\u{1f5d}' | '\u{1f5f}' | '\u{1fea}' | '\u{1feb}' => 'Ύ',
+        '\u{1fe4}' | '\u{1fe5}' => 'ρ',
+        '\u{1fec}' => 'Ρ',
+        '\u{1f60}' | '\u{1f61}' | '\u{1fa0}' | '\u{1fa1}' | '\u{1ff3}' => 'ω',
+        '\u{1f62}'..='\u{1f67}' | '\u{1f7c}' | '\u{1f7d}' | '\u{1fa2}'..='\u{1fa7}' | '\u{1ff2}' | '\u{1ff4}' | '\u{1ff6}' | '\u{1ff7}' => 'ώ',
+        '\u{1f68}' | '\u{1f69}' | '\u{1fa8}' | '\u{1fa9}' | '\u{1ffc}' => 'Ω',
+        '\u{1f6a}'..='\u{1f6f}' | '\u{1faa}'..='\u{1faf}' | '\u{1ffa}' | '\u{1ffb}' => 'Ώ',
+        _ => '\'',
+    }
+}
+
+/// Typographic punctuation that printers don't have → plain ASCII.
+fn fold(c: char) -> char {
+    match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}' | '\u{2019}' | '\u{02bc}' | '\u{0384}' | '\u{1fbd}' | '\u{1fbf}' | '\u{1ffd}' => '\'',
+        '\u{201c}' | '\u{201d}' | '\u{201e}' => '"',
+        '\u{2026}' => '.',
+        '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' => ' ',
+        _ => c,
+    }
+}
+
+fn enc_char_for(c: char, codepage: Option<u8>) -> u8 {
     if c == '\t' {
         b' '
     } else if (' '..='~').contains(&c) {
         c as u8
     } else {
-        cp737(c).unwrap_or(b'?')
+        let mapped = match codepage {
+            Some(47) => cp1253(c),
+            Some(15) => iso8859_7(c),
+            Some(38) => cp869(c),
+            _ => cp737(c),
+        };
+        mapped.unwrap_or(b'?')
     }
 }
 
-/// Greek letters in code page 737 (used when "print Greek as Latin" is off).
+/// Greek letters in code page 737 (ESC/POS page 14).
 fn cp737(c: char) -> Option<u8> {
     const UPPER: &str = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ";
     const LOWER: &str = "αβγδεζηθικλμνξοπρσςτυφχψ";
@@ -979,11 +1141,11 @@ fn cp737(c: char) -> Option<u8> {
         'ά' => 0xE1,
         'έ' => 0xE2,
         'ή' => 0xE3,
-        'ϊ' => 0xE4,
+        'ϊ' | 'ΐ' => 0xE4,
         'ί' => 0xE5,
         'ό' => 0xE6,
         'ύ' => 0xE7,
-        'ϋ' => 0xE8,
+        'ϋ' | 'ΰ' => 0xE8,
         'ώ' => 0xE9,
         'Ά' => 0xEA,
         'Έ' => 0xEB,
@@ -992,6 +1154,130 @@ fn cp737(c: char) -> Option<u8> {
         'Ό' => 0xEE,
         'Ύ' => 0xEF,
         'Ώ' => 0xF0,
+        'Ϊ' => 0xF4,
+        'Ϋ' => 0xF5,
+        '\u{00b7}' => 0xFA,
+        _ => return None,
+    })
+}
+
+/// Windows-1253 Greek (ESC/POS page 47).
+fn cp1253(c: char) -> Option<u8> {
+    match c {
+        '\u{20ac}' => Some(0x80),
+        '\u{0385}' => Some(0xA1),
+        'Ά' => Some(0xA2),
+        _ => iso8859_7_common(c),
+    }
+}
+
+/// ISO-8859-7 Greek (ESC/POS page 15).
+fn iso8859_7(c: char) -> Option<u8> {
+    match c {
+        '\u{0385}' => Some(0xB5),
+        'Ά' => Some(0xB6),
+        _ => iso8859_7_common(c),
+    }
+}
+
+/// Shared layout of Windows-1253 and ISO-8859-7 (0xC0..=0xFE and common symbols).
+fn iso8859_7_common(c: char) -> Option<u8> {
+    let u = c as u32;
+    if (0x0390..=0x03CE).contains(&u) && u != 0x03A2 {
+        return Some((u - 0x0390 + 0xC0) as u8);
+    }
+    Some(match c {
+        '\u{00ab}' => 0xAB,
+        '\u{0384}' => 0xB4,
+        '\u{00b7}' => 0xB7,
+        'Έ' => 0xB8,
+        'Ή' => 0xB9,
+        'Ί' => 0xBA,
+        '\u{00bb}' => 0xBB,
+        'Ό' => 0xBC,
+        'Ύ' => 0xBE,
+        'Ώ' => 0xBF,
+        _ => return None,
+    })
+}
+
+/// IBM CP869 Greek-2 (ESC/POS page 38).
+fn cp869(c: char) -> Option<u8> {
+    Some(match c {
+        'Ά' => 0x86,
+        '\u{00b7}' => 0x88,
+        'Έ' => 0x8D,
+        'Ή' => 0x8F,
+        'Ί' => 0x90,
+        'Ϊ' => 0x91,
+        'Ό' => 0x92,
+        'Ύ' => 0x95,
+        'Ϋ' => 0x96,
+        'Ώ' => 0x98,
+        'ά' => 0x9B,
+        'έ' => 0x9D,
+        'ή' => 0x9E,
+        'ί' => 0x9F,
+        'ϊ' => 0xA0,
+        'ΐ' => 0xA1,
+        'ό' => 0xA2,
+        'ύ' => 0xA3,
+        'Α' => 0xA4,
+        'Β' => 0xA5,
+        'Γ' => 0xA6,
+        'Δ' => 0xA7,
+        'Ε' => 0xA8,
+        'Ζ' => 0xA9,
+        'Η' => 0xAA,
+        'Θ' => 0xAC,
+        'Ι' => 0xAD,
+        '\u{00ab}' => 0xAE,
+        '\u{00bb}' => 0xAF,
+        'Κ' => 0xB5,
+        'Λ' => 0xB6,
+        'Μ' => 0xB7,
+        'Ν' => 0xB8,
+        'Ξ' => 0xBD,
+        'Ο' => 0xBE,
+        'Π' => 0xC6,
+        'Ρ' => 0xC7,
+        'Σ' => 0xCF,
+        'Τ' => 0xD0,
+        'Υ' => 0xD1,
+        'Φ' => 0xD2,
+        'Χ' => 0xD3,
+        'Ψ' => 0xD4,
+        'Ω' => 0xD5,
+        'α' => 0xD6,
+        'β' => 0xD7,
+        'γ' => 0xD8,
+        'δ' => 0xDD,
+        'ε' => 0xDE,
+        'ζ' => 0xE0,
+        'η' => 0xE1,
+        'θ' => 0xE2,
+        'ι' => 0xE3,
+        'κ' => 0xE4,
+        'λ' => 0xE5,
+        'μ' => 0xE6,
+        'ν' => 0xE7,
+        'ξ' => 0xE8,
+        'ο' => 0xE9,
+        'π' => 0xEA,
+        'ρ' => 0xEB,
+        'σ' => 0xEC,
+        'ς' => 0xED,
+        'τ' => 0xEE,
+        '\u{0384}' => 0xEF,
+        'υ' => 0xF2,
+        'φ' => 0xF3,
+        'χ' => 0xF4,
+        'ψ' => 0xF6,
+        '\u{0385}' => 0xF7,
+        'ω' => 0xFA,
+        'ϋ' => 0xFB,
+        'ΰ' => 0xFC,
+        'ώ' => 0xFD,
         _ => return None,
     })
 }
@@ -1052,7 +1338,12 @@ fn translit(s: &str) -> String {
                 }
             }
             Some(l) => out.push_str(l),
-            None => out.push(fold(c)),
+            None => match c {
+                '\u{20ac}' => out.push_str("EUR"),
+                '\u{ab}' | '\u{bb}' => out.push('"'),
+                '\u{00b7}' => out.push('.'),
+                _ => out.push(fold(c)),
+            },
         }
         i += 1;
     }
@@ -1072,6 +1363,34 @@ mod tests {
         assert_eq!(translit("Θέατρο"), "Theatro");
         assert_eq!(translit("Βανέσα"), "Vanesa");
         assert_eq!(translit("Σάκης Ρουβάς"), "Sakis Rouvas");
+    }
+
+    #[test]
+    fn greek_slip_selects_codepage_and_encodes_bytes() {
+        let mut cfg = Config::default();
+        cfg.pip_stickers = false;
+        assert!(!cfg.greeklish);
+
+        const ALL_GREEK: &str = "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ ΆΈΉΊΌΎΏ ΪΫ αβγδεζηθικλμνξοπρσςτυφχψω άέήίόύώ ϊϋ ΐΰ «10€»;";
+        for page in [None, Some(14), Some(15), Some(38), Some(47)] {
+            cfg.codepage = page;
+            let expected_cp = page.unwrap_or(DEFAULT_GREEK_CODEPAGE);
+            let data = text_slip(&cfg, ALL_GREEK, &opts());
+            assert!(
+                data.starts_with(&[ESC, b'@', FS, b'.', ESC, b't', expected_cp]),
+                "missing header for page {page:?}"
+            );
+            assert!(!data.contains(&b'?'), "unmapped '?' for page {expected_cp}");
+        }
+
+        // WPC1253 (page 47) encodes native Windows-1253 bytes including ΐ (0xC0) and € (0x80)
+        cfg.codepage = Some(47);
+        let wpc = text_slip(&cfg, "Πρωΐ 10€", &opts());
+        assert!(wpc.windows(4).any(|w| w == [0xD0, 0xF1, 0xF9, 0xC0]));
+        assert!(wpc.contains(&0x80));
+
+        // Decomposed NFD and polytonic Greek normalize cleanly
+        assert_eq!(normalize_greek("Καλη\u{0301} \u{1f71}\u{037e}"), "Καλή ά;");
     }
 
     #[test]

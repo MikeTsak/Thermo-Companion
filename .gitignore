@@ -3,3 +3,5 @@
 *.bin
 config.json
 prototype/
+
+/clockit_backup_*.csv
